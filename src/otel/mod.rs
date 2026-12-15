@@ -11,16 +11,21 @@ pub mod exporter;
 
 use {
     crate::config::{Config, get_config},
+    libc::gethostname,
     opentelemetry::{KeyValue, logs::LoggerProvider as _, trace::TracerProvider as _},
     opentelemetry_proto::tonic::{
         logs::v1::ResourceLogs, metrics::v1::ResourceMetrics, trace::v1::ResourceSpans,
     },
     opentelemetry_sdk::{
         Resource,
-        logs::SdkLoggerProvider,
+        logs::{SdkLogger, SdkLoggerProvider},
         trace::{SdkTracerProvider, Tracer},
     },
+    pgrx::pg_sys::{
+        InvalidOid, IsTransactionState, MyDatabaseId, PostPortNumber, get_database_name,
+    },
     std::{
+        ffi::CStr,
         sync::{Mutex, OnceLock, PoisonError},
         time::{Duration, Instant},
     },
@@ -106,10 +111,10 @@ pub fn host_name() -> &'static str {
         // the POSIX HOST_NAME_MAX minimum (64) and typical limits (255).
         unsafe {
             let mut buf = [0u8; 256];
-            if libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) != 0 {
+            if gethostname(buf.as_mut_ptr().cast(), buf.len()) != 0 {
                 return "unknown".to_string();
             }
-            std::ffi::CStr::from_ptr(buf.as_ptr().cast())
+            CStr::from_ptr(buf.as_ptr().cast())
                 .to_string_lossy()
                 .into_owned()
         }
@@ -146,9 +151,7 @@ pub fn ensure_init() {
                 KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
                 KeyValue::new(
                     "service.instance.id",
-                    format!("{}:{}", host_name(), unsafe {
-                        pgrx::pg_sys::PostPortNumber
-                    }),
+                    format!("{}:{}", host_name(), unsafe { PostPortNumber }),
                 ),
                 KeyValue::new("db.system.name", "postgresql"),
                 KeyValue::new("db.namespace", db_name()),
@@ -181,18 +184,14 @@ fn db_name() -> String {
     unsafe {
         // `get_database_name` does a syscache/catalog lookup, which requires
         // both a valid database connection and an active transaction.
-        if pgrx::pg_sys::MyDatabaseId == pgrx::pg_sys::InvalidOid
-            || !pgrx::pg_sys::IsTransactionState()
-        {
+        if MyDatabaseId == InvalidOid || !IsTransactionState() {
             return "unknown".to_string();
         }
-        let name = pgrx::pg_sys::get_database_name(pgrx::pg_sys::MyDatabaseId);
+        let name = get_database_name(MyDatabaseId);
         if name.is_null() {
             "unknown".to_string()
         } else {
-            std::ffi::CStr::from_ptr(name)
-                .to_string_lossy()
-                .into_owned()
+            CStr::from_ptr(name).to_string_lossy().into_owned()
         }
     }
 }
@@ -208,7 +207,7 @@ pub fn tracer() -> &'static Tracer {
 
 /// A logger from the process' [`SdkLoggerProvider`]. Initializes the pipeline
 /// on first use.
-pub fn logger() -> opentelemetry_sdk::logs::SdkLogger {
+pub fn logger() -> SdkLogger {
     ensure_init();
     PROVIDERS
         .get()

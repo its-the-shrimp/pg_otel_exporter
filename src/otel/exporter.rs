@@ -10,7 +10,7 @@
 
 use {
     super::{Event, config},
-    crossbeam_channel::{Receiver, RecvTimeoutError, Sender},
+    crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded},
     opentelemetry::InstrumentationScope,
     opentelemetry_proto::{
         tonic::{
@@ -28,13 +28,14 @@ use {
     pgrx::{pg_sys, prelude::pg_guard},
     prost::Message,
     std::{
-        future::Future,
-        mem::replace,
+        future::{Future, ready},
+        mem::{replace, take},
         panic::catch_unwind,
         sync::{Mutex, OnceLock, PoisonError},
         thread::{Builder, JoinHandle, sleep},
         time::{Duration, Instant},
     },
+    ureq::{Agent, Error},
 };
 
 // ---- queue ------------------------------------------------------------------
@@ -69,14 +70,14 @@ static EXPORTER: Mutex<Exporter> = Mutex::new(Exporter {
 ///
 /// Deliberately separate from [`EXPORTER`]: `http_post` must never hold the
 /// shared exporter lock across network I/O.
-static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static HTTP_AGENT: OnceLock<Agent> = OnceLock::new();
 
 /// POST `body` to `{endpoint}{path}` over the shared [`HTTP_AGENT`].
 fn http_post(endpoint: &str, path: &str, body: &[u8]) -> Result<(), String> {
     let url = format!("{endpoint}{path}");
     let agent = HTTP_AGENT.get_or_init(|| {
-        ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
+        Agent::new_with_config(
+            Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(2)))
                 .build(),
         )
@@ -88,7 +89,7 @@ fn http_post(endpoint: &str, path: &str, body: &[u8]) -> Result<(), String> {
     {
         Ok(_) => Ok(()),
         // 4xx/5xx (http_status_as_error is on by default)
-        Err(ureq::Error::StatusCode(status)) => Err(format!("{url} -> HTTP {status}")),
+        Err(Error::StatusCode(status)) => Err(format!("{url} -> HTTP {status}")),
         Err(e) => Err(format!("{url}: {e}")),
     }
 }
@@ -107,7 +108,7 @@ fn ensure_started_with(exporter: &mut Exporter) {
             pg_sys::on_proc_exit(Some(exit_flush), pg_sys::Datum::from(0usize));
         }
     }
-    let (tx, rx) = crossbeam_channel::bounded(QUEUE_CAP);
+    let (tx, rx) = bounded(QUEUE_CAP);
     exporter.receiver = Some(rx);
     exporter.sender = Some(tx);
     // Spawned while the lock is still held: `run` blocks on this mutex until
@@ -282,7 +283,7 @@ fn post_all(
     let mut errors = Vec::new();
     if !spans.is_empty() {
         let body = TracesData {
-            resource_spans: std::mem::take(spans),
+            resource_spans: take(spans),
         }
         .encode_to_vec();
         if let Err(e) = http_post(&endpoint, "/v1/traces", &body) {
@@ -291,7 +292,7 @@ fn post_all(
     }
     if !metrics.is_empty() {
         let body = MetricsData {
-            resource_metrics: std::mem::take(metrics),
+            resource_metrics: take(metrics),
         }
         .encode_to_vec();
         if let Err(e) = http_post(&endpoint, "/v1/metrics", &body) {
@@ -300,7 +301,7 @@ fn post_all(
     }
     if !logs.is_empty() {
         let body = LogsData {
-            resource_logs: std::mem::take(logs),
+            resource_logs: take(logs),
         }
         .encode_to_vec();
         if let Err(e) = http_post(&endpoint, "/v1/logs", &body) {
@@ -331,7 +332,7 @@ impl SpanExporter for QueueSpanExporter {
             queue(Event::Spans(spans));
             Ok(())
         };
-        std::future::ready(result)
+        ready(result)
     }
 
     fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {

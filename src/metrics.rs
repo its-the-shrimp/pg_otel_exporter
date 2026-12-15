@@ -7,7 +7,7 @@
 
 use crate::{
     config::{METRIC_EXPORT_INTERVAL, METRICS},
-    otel::{Event, active},
+    otel::{Event, active, ensure_init, resource},
 };
 
 use {
@@ -18,8 +18,8 @@ use {
     opentelemetry_sdk::{
         error::OTelSdkResult,
         metrics::{
-            InstrumentKind, ManualReader, Pipeline, Temporality, data::ResourceMetrics,
-            reader::MetricReader,
+            InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
+            data::ResourceMetrics, reader::MetricReader,
         },
     },
     pgrx::{
@@ -31,7 +31,10 @@ use {
     },
     std::{
         collections::HashMap,
+        fmt::{self, Debug, Formatter},
+        panic::{AssertUnwindSafe, catch_unwind},
         sync::{Arc, Weak},
+        thread::sleep,
         time::{Duration, SystemTime},
     },
 };
@@ -51,8 +54,8 @@ const SLICE: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct SharedManualReader(Arc<ManualReader>);
 
-impl std::fmt::Debug for SharedManualReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for SharedManualReader {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str("SharedManualReader")
     }
 }
@@ -379,14 +382,14 @@ pub extern "C-unwind" fn metrics_worker() {
         // `ensure_init()` resolves the database name via the syscache, which
         // requires both a database connection and an active transaction. It
         // must therefore run inside `BackgroundWorker::transaction`.
-        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-            crate::otel::ensure_init();
+        BackgroundWorker::transaction(AssertUnwindSafe(|| {
+            ensure_init();
         }));
 
         // provider must be kept alive for the process lifetime of the worker
-        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        let provider = SdkMeterProvider::builder()
             .with_reader(SharedManualReader(reader.clone()))
-            .with_resource(crate::otel::resource().clone())
+            .with_resource(resource().clone())
             .build();
         let meter = provider.meter("pg_otel_exporter");
         let mut instruments = Instruments::new(meter);
@@ -414,8 +417,8 @@ pub extern "C-unwind" fn metrics_worker() {
             if !active() || !METRICS.get() {
                 continue;
             }
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                BackgroundWorker::transaction(AssertUnwindSafe(|| {
                     Spi::connect(|client| collect(client, &mut instruments));
                 }));
             }));
@@ -424,7 +427,7 @@ pub extern "C-unwind" fn metrics_worker() {
                 unsafe {
                     pg_sys::AbortCurrentTransaction();
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                sleep(Duration::from_secs(1));
                 continue;
             }
 

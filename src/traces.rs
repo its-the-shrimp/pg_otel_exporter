@@ -24,7 +24,7 @@
 
 use {
     crate::{
-        config::{TRACES, TRANSACTION_SPANS},
+        config::{TRACES, TRACES_SAMPLER_ARG, TRANSACTION_SPANS},
         otel::{self, tracer},
         sql::{TraceCtx, parse_traceparent, traceparent_from_statement},
     },
@@ -36,13 +36,15 @@ use {
         },
     },
     opentelemetry_sdk::trace::{IdGenerator as _, RandomIdGenerator, Span as SdkSpan},
-    pgrx::{pg_getarg, pg_return_void, prelude::*},
+    pgrx::{direct_function_call, pg_getarg, pg_return_void, prelude::*},
     std::{
         borrow::Cow,
         cell::RefCell,
-        ffi::{CStr, c_char},
+        ffi::{CStr, c_char, c_void},
+        process::id,
+        ptr::null_mut,
         sync::OnceLock,
-        time::SystemTime,
+        time::{SystemTime, UNIX_EPOCH},
     },
 };
 
@@ -221,7 +223,7 @@ static mut PREV: PrevHooks = PrevHooks {
 /// Sampling roll for root spans without propagated context.
 #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn roll_sample() -> bool {
-    let ratio = crate::config::TRACES_SAMPLER_ARG.get();
+    let ratio = TRACES_SAMPLER_ARG.get();
     if ratio >= 1.0 {
         return true;
     }
@@ -235,9 +237,9 @@ fn roll_sample() -> bool {
     } else {
         // extremely defensive fallback
         SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64)
-            ^ (u64::from(std::process::id()) << 32)
+            ^ (u64::from(id()) << 32)
             | 1
     };
     (v as f64 / u64::MAX as f64) < ratio
@@ -776,7 +778,7 @@ fn traceparent_proc_oid() -> pg_sys::Oid {
         return *oid;
     }
     match unsafe {
-        pgrx::direct_function_call::<pg_sys::Oid>(
+        direct_function_call::<pg_sys::Oid>(
             pg_sys::to_regprocedure,
             &["traceparent(text)".into_datum()],
         )
@@ -874,7 +876,7 @@ unsafe extern "C-unwind" fn subxact_callback(
     event: pg_sys::SubXactEvent::Type,
     _my_subid: pg_sys::SubTransactionId,
     _parent_subid: pg_sys::SubTransactionId,
-    _arg: *mut std::ffi::c_void,
+    _arg: *mut c_void,
 ) {
     use pg_sys::SubXactEvent;
 
@@ -913,10 +915,7 @@ unsafe extern "C-unwind" fn subxact_callback(
 ///
 /// (The transaction's start time is recorded on the `BEGIN` statement, in
 /// the `ProcessUtility` hook — Postgres fires no event at transaction start.)
-unsafe extern "C-unwind" fn xact_callback(
-    event: pg_sys::XactEvent::Type,
-    _arg: *mut std::ffi::c_void,
-) {
+unsafe extern "C-unwind" fn xact_callback(event: pg_sys::XactEvent::Type, _arg: *mut c_void) {
     use pg_sys::XactEvent;
 
     match event {
@@ -1075,7 +1074,7 @@ pub fn last_resolved_ctx() -> Option<TraceCtx> {
 /// always executes inside a transaction (SPI runs atomically).
 #[cfg(any(test, feature = "pg_test"))]
 pub fn run_xact_callback(event: pg_sys::XactEvent::Type) {
-    unsafe { xact_callback(event, std::ptr::null_mut()) };
+    unsafe { xact_callback(event, null_mut()) };
 }
 
 /// Test hook: simulate a transaction span in flight, as [`push_txn_span`]
@@ -1153,6 +1152,6 @@ pub unsafe fn install() {
     pg_sys::ProcessUtility_hook = Some(process_utility_hook);
 
     // Unwind the query stack when a (sub)transaction aborts.
-    pg_sys::RegisterXactCallback(Some(xact_callback), std::ptr::null_mut());
-    pg_sys::RegisterSubXactCallback(Some(subxact_callback), std::ptr::null_mut());
+    pg_sys::RegisterXactCallback(Some(xact_callback), null_mut());
+    pg_sys::RegisterSubXactCallback(Some(subxact_callback), null_mut());
 }

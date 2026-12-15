@@ -5,15 +5,27 @@
 //! whose processor hands them to our export queue. Correlation with the
 //! running query is set via the record's trace context.
 
-use std::{cell::Cell, ffi::CStr, time::SystemTime};
-
 use {
-    crate::traces::active_span_context,
-    opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, Severity},
+    crate::{
+        config::{LOGS, log_level},
+        otel::{active, logger},
+        traces::active_span_context,
+    },
+    opentelemetry::{
+        Key,
+        logs::{AnyValue, LogRecord as _, Logger as _, Severity},
+    },
     pgrx::prelude::*,
+    std::{
+        cell::Cell,
+        ffi::CStr,
+        mem::transmute,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::SystemTime,
+    },
 };
 
-static PREV_EMIT_LOG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PREV_EMIT_LOG: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// Reentrancy guard: logging about our own log processing would recurse
@@ -24,12 +36,12 @@ thread_local! {
 type EmitLogFn = unsafe extern "C-unwind" fn(*mut pg_sys::ErrorData);
 
 fn prev_emit_log() -> Option<EmitLogFn> {
-    let p = PREV_EMIT_LOG.load(std::sync::atomic::Ordering::SeqCst);
+    let p = PREV_EMIT_LOG.load(Ordering::SeqCst);
     if p == 0 {
         None
     } else {
         // SAFETY: stored from a valid fn pointer of exactly this type
-        Some(unsafe { std::mem::transmute::<usize, EmitLogFn>(p) })
+        Some(unsafe { transmute::<usize, EmitLogFn>(p) })
     }
 }
 
@@ -60,7 +72,7 @@ unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
         prev(edata);
     }
 
-    if IN_HOOK.with(std::cell::Cell::get) {
+    if IN_HOOK.with(Cell::get) {
         return;
     }
     // background workers are too fragile a place to capture logs (their
@@ -68,7 +80,7 @@ unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
     if pg_sys::MyBackendType == pg_sys::BackendType::B_BG_WORKER {
         return;
     }
-    if !crate::otel::active() || !crate::config::LOGS.get() || edata.is_null() {
+    if !active() || !LOGS.get() || edata.is_null() {
         return;
     }
 
@@ -81,7 +93,7 @@ unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
     };
 
     // level filter
-    if let Some(min) = crate::config::log_level()
+    if let Some(min) = log_level()
         && elevel < min
     {
         return;
@@ -146,30 +158,26 @@ unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
     ));
 
     let now = SystemTime::now();
-    let logger = crate::otel::logger();
-    let mut record = logger.create_log_record();
+    let log = logger();
+    let mut record = log.create_log_record();
     record.set_timestamp(now);
     record.set_observed_timestamp(now);
     record.set_severity_text(sev_text);
     record.set_severity_number(sev);
     record.set_body(AnyValue::String(message.into()));
-    record.add_attributes(
-        attrs
-            .into_iter()
-            .map(|(k, v)| (opentelemetry::Key::new(k), v)),
-    );
+    record.add_attributes(attrs.into_iter().map(|(k, v)| (Key::new(k), v)));
 
     // correlate with the active query span, if any
     if let Some(sc) = active_span_context() {
         record.set_trace_context(sc.trace_id(), sc.span_id(), Some(sc.trace_flags()));
     }
 
-    logger.emit(record);
+    log.emit(record);
 }
 
 pub unsafe fn install() {
     if let Some(prev) = pg_sys::emit_log_hook {
-        PREV_EMIT_LOG.store(prev as usize, std::sync::atomic::Ordering::SeqCst);
+        PREV_EMIT_LOG.store(prev as usize, Ordering::SeqCst);
     }
 
     pg_sys::emit_log_hook = Some(emit_log_hook);

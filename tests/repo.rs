@@ -34,7 +34,7 @@ fn test_no_default_pg_version() {
         .split("[features]")
         .nth(1)
         .expect("no [features] section in Cargo.toml")
-        .split("[")
+        .split('[')
         .next()
         .expect("empty [features] section");
     let default = features
@@ -52,7 +52,7 @@ fn test_no_default_pg_version() {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .split(',')
-        .map(|feature| feature.trim())
+        .map(str::trim)
         .filter(|feature| !feature.is_empty())
         .collect();
     assert!(

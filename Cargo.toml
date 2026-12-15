@@ -1,6 +1,6 @@
 [package]
 name = "pg_otel_exporter"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 
 [lib]
@@ -59,6 +59,7 @@ deref_by_slicing = "warn"
 infinite_loop = "warn"
 mixed_read_write_in_expression = "warn"
 exit = "warn"
+absolute_paths = "warn"
 
 pedantic = { level = "warn", priority = -1 }
 must_use_candidate = "allow"

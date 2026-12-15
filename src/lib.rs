@@ -67,8 +67,13 @@ extern "C-unwind" fn _PG_init() {
 #[pg_schema]
 mod tests {
     use {
-        crate::traces::{last_resolved_ctx, query_stack_depth, resolve_fresh_ctx, txn_id_for_test},
+        crate::traces::{
+            ingest_traceparent, last_resolved_ctx, pending_started_at, pop_txn_entry,
+            push_dropped_txn_entry, query_stack_depth, record_txn_start_for_test,
+            resolve_fresh_ctx, run_xact_callback, traceparent_proc_oid_for_test, txn_id_for_test,
+        },
         pgrx::prelude::*,
+        std::ptr::null_mut,
     };
 
     /// Two valid traceparents with distinct trace and span ids.
@@ -138,7 +143,7 @@ mod tests {
         // pg_tests run inside the framework's explicit transaction, whose
         // span is already in flight; remove it, so the CALL latches the way
         // it would as the first statement of a block.
-        crate::traces::pop_txn_entry();
+        pop_txn_entry();
         Spi::run(&format!("CALL traceparent('{TP_A}')")).expect("CALL traceparent failed");
 
         let ctx = resolve_fresh_ctx("SELECT 1").expect("latched traceparent not resolved");
@@ -158,7 +163,7 @@ mod tests {
     /// A later `CALL` overwrites the latch (last call wins).
     #[pg_test]
     fn test_traceparent_call_overwrites_previous_latch() {
-        crate::traces::pop_txn_entry();
+        pop_txn_entry();
         Spi::run(&format!("CALL traceparent('{TP_A}')")).expect("CALL traceparent failed");
         Spi::run(&format!("CALL traceparent('{TP_B}')")).expect("CALL traceparent failed");
 
@@ -177,11 +182,11 @@ mod tests {
     /// with the real event, as Postgres would.
     #[pg_test]
     fn test_traceparent_latch_cleared_at_commit() {
-        crate::traces::pop_txn_entry();
+        pop_txn_entry();
         Spi::run(&format!("CALL traceparent('{TP_A}')")).expect("CALL traceparent failed");
         assert!(resolve_fresh_ctx("SELECT 1").is_some());
 
-        crate::traces::run_xact_callback(pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT);
+        run_xact_callback(pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT);
         assert!(
             resolve_fresh_ctx("SELECT 1").is_none(),
             "latch survived the commit boundary"
@@ -191,11 +196,11 @@ mod tests {
     /// The latch is dropped when the transaction aborts (`XACT_EVENT_ABORT`).
     #[pg_test]
     fn test_traceparent_latch_cleared_at_abort() {
-        crate::traces::pop_txn_entry();
+        pop_txn_entry();
         Spi::run(&format!("CALL traceparent('{TP_A}')")).expect("CALL traceparent failed");
         assert!(resolve_fresh_ctx("SELECT 1").is_some());
 
-        crate::traces::run_xact_callback(pg_sys::XactEvent::XACT_EVENT_ABORT);
+        run_xact_callback(pg_sys::XactEvent::XACT_EVENT_ABORT);
         assert!(
             resolve_fresh_ctx("SELECT 1").is_none(),
             "latch survived the abort boundary"
@@ -207,7 +212,7 @@ mod tests {
     /// latch must survive — the request continues and stays in its trace.
     #[pg_test]
     fn test_traceparent_latch_survives_handled_subxact_exception() {
-        crate::traces::pop_txn_entry();
+        pop_txn_entry();
         Spi::run("CREATE TEMP TABLE otel_tp_latch_test(i int)")
             .expect("failed to create temp table");
         Spi::run("INSERT INTO otel_tp_latch_test VALUES (0)").expect("failed to insert test row");
@@ -239,7 +244,7 @@ mod tests {
     /// `IsTransactionBlock()` yields for a real autocommit call.
     #[pg_test]
     fn test_traceparent_call_outside_tx_is_ignored() {
-        crate::traces::ingest_traceparent(TP_A, false);
+        ingest_traceparent(TP_A, false);
         assert!(
             resolve_fresh_ctx("SELECT 1").is_none(),
             "call outside a transaction must not latch"
@@ -256,7 +261,7 @@ mod tests {
     /// latch is kept for the transaction span's adoption.
     #[pg_test]
     fn test_comment_wins_over_latched_traceparent() {
-        crate::traces::pop_txn_entry();
+        pop_txn_entry();
         Spi::run(&format!("CALL traceparent('{TP_A}')")).expect("CALL traceparent failed");
 
         let stmt = format!("SELECT 1 /* traceparent='{TP_B}' */");
@@ -278,7 +283,7 @@ mod tests {
     /// enclosing statement's span.
     #[pg_test]
     fn test_nested_statements_do_not_resolve_latch() {
-        crate::traces::pop_txn_entry();
+        pop_txn_entry();
         Spi::run(&format!("CALL traceparent('{TP_A}')")).expect("CALL traceparent failed");
         Spi::run("CREATE TEMP TABLE otel_tp_nested(i int)").expect("failed to create temp table");
         Spi::run(
@@ -314,7 +319,7 @@ mod tests {
         };
         assert!(is_tx_control_node(&raw mut tx));
         assert!(!is_tx_control_node(&raw mut drop));
-        assert!(!is_tx_control_node(std::ptr::null_mut()));
+        assert!(!is_tx_control_node(null_mut()));
     }
 
     /// `CALL` statements of the extension's own `traceparent` procedure are
@@ -325,7 +330,7 @@ mod tests {
     fn test_traceparent_call_node_detection() {
         use crate::traces::is_traceparent_call;
 
-        let oid = crate::traces::traceparent_proc_oid_for_test();
+        let oid = traceparent_proc_oid_for_test();
 
         unsafe {
             // the extension's own traceparent procedure is ours; the same
@@ -383,10 +388,7 @@ mod tests {
     /// The `traceparent(text)` procedure's OID resolves to a real procedure.
     #[pg_test]
     fn test_traceparent_proc_oid_resolves() {
-        assert_ne!(
-            crate::traces::traceparent_proc_oid_for_test(),
-            pg_sys::InvalidOid
-        );
+        assert_ne!(traceparent_proc_oid_for_test(), pg_sys::InvalidOid);
     }
 
     /// Only `BEGIN`/`START TRANSACTION` count as opening an explicit block;
@@ -413,7 +415,7 @@ mod tests {
                 "unexpected detection for kind {kind:?}"
             );
         }
-        assert!(!is_begin_txn_node(std::ptr::null_mut()));
+        assert!(!is_begin_txn_node(null_mut()));
     }
 
     /// A `BEGIN` records the transaction's start time (the transaction span
@@ -426,13 +428,13 @@ mod tests {
     fn test_begin_records_pending_start_time_until_commit() {
         // The framework's own `BEGIN` already recorded a start time (tests
         // run inside an explicit transaction); a fresh BEGIN re-records it.
-        crate::traces::record_txn_start_for_test();
+        record_txn_start_for_test();
         assert!(
-            crate::traces::pending_started_at().is_some(),
+            pending_started_at().is_some(),
             "a BEGIN must record the transaction's start time"
         );
-        crate::traces::run_xact_callback(pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT);
-        assert_eq!(crate::traces::pending_started_at(), None);
+        run_xact_callback(pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT);
+        assert_eq!(pending_started_at(), None);
     }
 
     /// On abort the transaction span entry is unwound with everything else,
@@ -440,13 +442,13 @@ mod tests {
     #[pg_test]
     fn test_xact_abort_unwinds_txn_entry() {
         let before = query_stack_depth();
-        crate::traces::record_txn_start_for_test();
-        crate::traces::push_dropped_txn_entry();
+        record_txn_start_for_test();
+        push_dropped_txn_entry();
         assert_eq!(query_stack_depth(), before + 1);
 
-        crate::traces::run_xact_callback(pg_sys::XactEvent::XACT_EVENT_ABORT);
+        run_xact_callback(pg_sys::XactEvent::XACT_EVENT_ABORT);
         assert_eq!(query_stack_depth(), 0, "QUERY_STACK leaked an entry");
-        assert_eq!(crate::traces::pending_started_at(), None);
+        assert_eq!(pending_started_at(), None);
     }
 
     /// `CALL traceparent` after the transaction span has started is
@@ -456,7 +458,7 @@ mod tests {
     fn test_traceparent_call_after_txn_span_started_is_discarded() {
         // pg_tests run inside the framework's explicit transaction, whose
         // span is already in flight — exactly the state this rule guards.
-        crate::traces::ingest_traceparent(TP_A, true);
+        ingest_traceparent(TP_A, true);
         assert!(
             resolve_fresh_ctx("SELECT 1").is_none(),
             "a call after the transaction span started must be discarded"
@@ -492,7 +494,7 @@ mod tests {
             "an all-zero span id is invalid"
         );
 
-        crate::traces::run_xact_callback(pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT);
+        run_xact_callback(pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT);
         let third = txn_id_for_test();
         assert_ne!(
             third, first,
