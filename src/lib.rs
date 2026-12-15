@@ -8,7 +8,10 @@
 //!   equal channels: a sqlcommenter-style SQL comment, or
 //!   `CALL traceparent(...)` inside an explicit transaction — the
 //!   transaction span adopts it, and everything the transaction does joins
-//!   the caller's trace under it.
+//!   the caller's trace under it. Turning `transaction_spans` off skips the
+//!   wrapping span: each query span then nests directly under the caller's
+//!   span, and carries the ID the transaction span would have had as a
+//!   `db.transaction_id` attribute.
 //! - **Metrics**: a background worker samples `pg_stat`_* views on an interval,
 //!   mirroring otelcol-contrib's Postgres receiver metric set.
 //!   Requires `shared_preload_libraries = 'pg_otel_exporter'`.
@@ -64,7 +67,7 @@ extern "C-unwind" fn _PG_init() {
 #[pg_schema]
 mod tests {
     use {
-        crate::traces::{last_resolved_ctx, query_stack_depth, resolve_fresh_ctx},
+        crate::traces::{last_resolved_ctx, query_stack_depth, resolve_fresh_ctx, txn_id_for_test},
         pgrx::prelude::*,
     };
 
@@ -457,6 +460,43 @@ mod tests {
         assert!(
             resolve_fresh_ctx("SELECT 1").is_none(),
             "a call after the transaction span started must be discarded"
+        );
+    }
+
+    /// `pg_otel_exporter.transaction_spans` defaults to on (transaction
+    /// spans wrap their queries).
+    #[pg_test]
+    fn test_transaction_spans_default_on() {
+        let value: String = Spi::get_one("SHOW pg_otel_exporter.transaction_spans")
+            .expect("SHOW failed")
+            .expect("pg_otel_exporter.transaction_spans not set");
+        assert_eq!(value, "on");
+    }
+
+    /// With transaction spans off, a query span carries the ID the
+    /// transaction span would have had: one per transaction (the first
+    /// captured query span reserves it), freed at the transaction's end.
+    ///
+    /// The take-or-generate entry point is invoked directly — real hook
+    /// invocations for top-level statements are unreachable from a pgrx
+    /// test (tests run nested inside the executor).
+    #[pg_test]
+    fn test_transaction_id_reserved_per_xact_and_cleared() {
+        let first = txn_id_for_test();
+        let second = txn_id_for_test();
+        assert_eq!(first, second, "the ID must be stable within a transaction");
+        assert_eq!(first.len(), 16, "a span id renders as 16 hex digits");
+        assert_ne!(
+            u64::from_str_radix(&first, 16).expect("span id must be hex"),
+            0,
+            "an all-zero span id is invalid"
+        );
+
+        crate::traces::run_xact_callback(pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT);
+        let third = txn_id_for_test();
+        assert_ne!(
+            third, first,
+            "the ID must be freed at the transaction's end"
         );
     }
 }

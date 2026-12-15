@@ -11,6 +11,7 @@ pub static ENDPOINT: GucSetting<Option<CString>> =
 pub static SERVICE_NAME: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"postgresql"));
 pub static TRACES: GucSetting<bool> = GucSetting::<bool>::new(true);
+pub static TRANSACTION_SPANS: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub static TRACES_SAMPLER_ARG: GucSetting<f64> = GucSetting::<f64>::new(1.0);
 pub static METRICS: GucSetting<bool> = GucSetting::<bool>::new(false);
 pub static METRIC_EXPORT_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(60_000);
@@ -98,6 +99,9 @@ fn service_name() -> String {
         .to_string()
 }
 
+// one attribute block per GUC: splitting this registration list adds
+// indirection, not clarity
+#[expect(clippy::too_many_lines)]
 pub fn define_all() {
     GucRegistry::define_bool_guc(
         c"pg_otel_exporter.sdk_disabled",
@@ -128,6 +132,14 @@ pub fn define_all() {
         c"Emit query spans",
         c"Report each executed statement as an OTel span.",
         &TRACES,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"pg_otel_exporter.transaction_spans",
+        c"Wrap explicit transaction blocks in a transaction span",
+        c"When true, each explicit transaction block gets a transaction span wrapping its statements. When false, no such span is created: each query span nests directly under the caller's span instead, and carries the ID the transaction span would have had as a db.transaction_id attribute.",
+        &TRANSACTION_SPANS,
         GucContext::Userset,
         GucFlags::default(),
     );

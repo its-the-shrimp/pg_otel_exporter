@@ -107,6 +107,7 @@ These are equivalent to the standard OpenTelemetry environment variables, minus 
 | GUC | Default | Meaning |
 | --- | --- | --- |
 | `pg_otel_exporter.traces` | `on` | Report each executed statement as a span, wrapped in a `transaction` span per explicit transaction block. |
+| `pg_otel_exporter.transaction_spans` | `on` | Wrap each explicit transaction block's statements in a `transaction` span. When off, no such span is created: each query span nests directly under the caller's span instead, and carries the ID the transaction span would have had as a `db.transaction_id` attribute. |
 | `pg_otel_exporter.metrics` | `on` | Enable the metrics background worker. |
 | `pg_otel_exporter.logs` | `on` | Export server log messages. |
 
@@ -123,6 +124,7 @@ These are equivalent to the standard OpenTelemetry environment variables, minus 
 | `db.statement` | full statement text (`transaction` spans omit it) |
 | `db.application_name` | `application_name` of the session |
 | `db.rows_affected` | rows processed |
+| `db.transaction_id` | ID the transaction span would have carried; on query spans of explicit transaction blocks when `transaction_spans` is off |
 
 Explicit transaction blocks get a `transaction` span wrapping their
 statements: it starts when the block's first captured statement runs (its
@@ -130,6 +132,13 @@ start time is backdated to the `BEGIN`), ends at pre-commit (or `PREPARE
 TRANSACTION`), and is marked as errored when the transaction aborts. Every
 statement of the block, and every log record the transaction raises, nests
 under it.
+
+With `pg_otel_exporter.transaction_spans` off, no `transaction` span is
+created. Each statement of the block then resolves its own propagated context
+and nests directly under the caller's span instead; every query span of the
+block carries a `db.transaction_id` attribute — the ID the transaction span
+would have carried (one per transaction, reserved by its first captured query
+span).
 
 Utility statements (DDL, `COPY`, `DO`, ...) are captured via the
 `ProcessUtility` hook. Transaction-control statements (`BEGIN`, `COMMIT`,
@@ -155,8 +164,8 @@ executed when the message was raised, plus `db.*` attributes.
 ## Trace-context propagation
 
 A query can join the caller's distributed trace: its span shares the caller's
-trace id and parents to the caller's span id, so it shows up nested under the
-application's request in Jaeger, OpenObserve, etc.
+trace id and has the caller's span as its direct parent, so it shows up nested
+under the application's request in Jaeger, OpenObserve, etc.
 
 Inside an explicit transaction block, the propagated context is adopted once
 by the transaction span — from the block's *first* statement — and every
@@ -164,7 +173,9 @@ statement of the block nests under it, so the whole transaction joins the
 caller's trace as one subtree. Later statements of the same block ignore
 their own propagated context (trace-context providers should send it on the
 first statement, or use the procedure below). Outside of explicit blocks
-(autocommit), each statement adopts its own context.
+(autocommit), each statement adopts its own context — and so do statements
+inside explicit blocks when `transaction_spans` is off, so they nest directly
+under the caller's span.
 
 Two sources mentioned below can attach a W3C `traceparent` to statements.
 When both are provided for the same statement, the comment wins and a warning is logged.
