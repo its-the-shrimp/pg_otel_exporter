@@ -93,22 +93,27 @@ pub fn config() -> Option<Config> {
 
 // ---- resource ---------------------------------------------------------------
 
-fn hostname() -> String {
-    // `libc::gethostname` is portable across Unix-like systems (Linux, macOS,
-    // BSDs); the previous /proc read only worked on Linux.
-    //
-    // SAFETY: `gethostname` writes at most `buf.len()` bytes into the buffer
-    // and NUL-terminates it if there is room (POSIX); 256 bytes is more than
-    // the POSIX HOST_NAME_MAX minimum (64) and typical limits (255).
-    unsafe {
-        let mut buf = [0u8; 256];
-        if libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) != 0 {
-            return "unknown".to_string();
+static HOST_NAME: OnceLock<String> = OnceLock::new();
+
+/// The machine's host name, resolved once per process.
+pub fn host_name() -> &'static str {
+    HOST_NAME.get_or_init(|| {
+        // `libc::gethostname` is portable across Unix-like systems (Linux, macOS,
+        // BSDs); the previous /proc read only worked on Linux.
+        //
+        // SAFETY: `gethostname` writes at most `buf.len()` bytes into the buffer
+        // and NUL-terminates it if there is room (POSIX); 256 bytes is more than
+        // the POSIX HOST_NAME_MAX minimum (64) and typical limits (255).
+        unsafe {
+            let mut buf = [0u8; 256];
+            if libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) != 0 {
+                return "unknown".to_string();
+            }
+            std::ffi::CStr::from_ptr(buf.as_ptr().cast())
+                .to_string_lossy()
+                .into_owned()
         }
-        std::ffi::CStr::from_ptr(buf.as_ptr().cast())
-            .to_string_lossy()
-            .into_owned()
-    }
+    })
 }
 
 /// The shared `OTel` `Resource` describing this PostgreSQL instance.
@@ -135,22 +140,19 @@ pub fn resource() -> &'static Resource {
 pub fn ensure_init() {
     PROVIDERS.get_or_init(|| {
         let snap = get_config();
-        let hostname = hostname();
         let resource = Resource::builder()
             .with_attributes([
                 KeyValue::new("service.name", snap.service_name),
                 KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
                 KeyValue::new(
                     "service.instance.id",
-                    format!("{}:{}", hostname, unsafe { pgrx::pg_sys::PostPortNumber }),
+                    format!("{}:{}", host_name(), unsafe {
+                        pgrx::pg_sys::PostPortNumber
+                    }),
                 ),
-                KeyValue::new("db.system", "postgresql"),
-                KeyValue::new(
-                    "db.version",
-                    pgrx::pg_sys::PG_VERSION.to_string_lossy().into_owned(),
-                ),
-                KeyValue::new("db.name", db_name()),
-                KeyValue::new("host.name", hostname),
+                KeyValue::new("db.system.name", "postgresql"),
+                KeyValue::new("db.namespace", db_name()),
+                KeyValue::new("host.name", host_name()),
             ])
             .build();
 

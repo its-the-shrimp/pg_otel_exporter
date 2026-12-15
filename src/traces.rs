@@ -294,11 +294,11 @@ fn remote_ctx(ctx: &TraceCtx) -> SpanContext {
 }
 
 /// Attributes shared by statement and transaction spans: the DB semantic
-/// conventions' identity keys.
+/// conventions' identity keys, plus the server address of this instance.
 ///
-/// Catalog lookups (`get_database_name`, `GetUserNameFromId`) are only safe
-/// inside a live transaction. Utility statements still run after a failed
-/// statement in an aborted transaction block (SET, SHOW, ROLLBACK), i.e. in
+/// Catalog lookups (`get_database_name`) are only safe inside a live
+/// transaction. Utility statements still run after a failed statement in an
+/// aborted transaction block (SET, SHOW, ROLLBACK), i.e. in
 /// `TRANS_DEFAULT`/`TRANS_ABORT` state where the syscache asserts — so gate
 /// them behind `IsTransactionState()`.
 fn common_attributes() -> [KeyValue; 4] {
@@ -309,21 +309,11 @@ fn common_attributes() -> [KeyValue; 4] {
         } else {
             cstr_or(pg_sys::get_database_name(pg_sys::MyDatabaseId), "unknown").into_owned()
         };
-        let user = if in_txn {
-            cstr_or(
-                pg_sys::GetUserNameFromId(pg_sys::GetUserId(), true),
-                "unknown",
-            )
-            .into_owned()
-        } else {
-            "unknown".to_string()
-        };
-        let app = cstr_or(pg_sys::application_name, "").into_owned();
         [
-            KeyValue::new("db.system", "postgresql"),
-            KeyValue::new("db.name", db),
-            KeyValue::new("db.user", user),
-            KeyValue::new("db.application_name", app),
+            KeyValue::new("db.system.name", "postgresql"),
+            KeyValue::new("db.namespace", db),
+            KeyValue::new("server.address", otel::host_name().to_string()),
+            KeyValue::new("server.port", i64::from(pg_sys::PostPortNumber)),
         ]
     }
 }
@@ -331,12 +321,48 @@ fn common_attributes() -> [KeyValue; 4] {
 fn statement_attributes(statement: &str, txn_id: Option<SpanId>) -> impl Iterator<Item = KeyValue> {
     common_attributes()
         .into_iter()
-        .chain([KeyValue::new("db.statement", statement.trim().to_string())])
+        .chain([KeyValue::new("db.query.text", statement.trim().to_string())])
         .chain(
             txn_id
                 .into_iter()
                 .map(|id| KeyValue::new("db.transaction_id", id.to_string())),
         )
+}
+
+/// The command tag's name (`SELECT`, `ALTER TABLE`, ...): the DB semantic
+/// conventions' `db.operation.name`, and the statement spans' name.
+fn command_tag_name(tag: pg_sys::CommandTag::Type) -> String {
+    let name = unsafe { pg_sys::GetCommandTagName(tag) };
+    if name.is_null() {
+        return "statement".to_string();
+    }
+    unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A statement's name, from its planned statement: the command tag's text,
+/// exactly as Postgres computes its completion tags. Executor statements are
+/// tagged from their `commandType`; utility statements from their parse node.
+fn statement_name(pstmt: *mut pg_sys::PlannedStmt) -> String {
+    unsafe {
+        if pstmt.is_null() {
+            return "statement".to_string();
+        }
+        if !(*pstmt).utilityStmt.is_null() {
+            return command_tag_name(pg_sys::CreateCommandTag((*pstmt).utilityStmt));
+        }
+        match (*pstmt).commandType {
+            pg_sys::CmdType::CMD_SELECT => "SELECT",
+            pg_sys::CmdType::CMD_INSERT => "INSERT",
+            pg_sys::CmdType::CMD_UPDATE => "UPDATE",
+            pg_sys::CmdType::CMD_DELETE => "DELETE",
+            #[cfg(not(feature = "pg14"))]
+            pg_sys::CmdType::CMD_MERGE => "MERGE",
+            _ => "statement",
+        }
+        .to_string()
+    }
 }
 
 fn transaction_attributes() -> impl Iterator<Item = KeyValue> {
@@ -422,7 +448,7 @@ fn push_txn_span(statement: &str) -> Option<TraceCtx> {
 ///
 /// `origin` identifies the statement, so that the matching end hook pops
 /// *this* entry and not an unrelated one.
-fn push_span(statement: &str, tag: &'static str, origin: Origin) {
+fn push_span(statement: &str, name: String, origin: Origin) {
     let depth = QUERY_STACK.with(|s| s.borrow().len());
 
     let top_level = depth == 0 && !is_parallel_worker();
@@ -488,8 +514,8 @@ fn push_span(statement: &str, tag: &'static str, origin: Origin) {
             },
         };
         let builder = tracer
-            .span_builder(tag)
-            .with_kind(SpanKind::Internal)
+            .span_builder(name)
+            .with_kind(SpanKind::Client)
             .with_attributes(statement_attributes(statement, txn_id))
             .with_start_time(SystemTime::now());
         let span = tracer.build_with_context(builder, &parent_cx);
@@ -580,7 +606,8 @@ unsafe extern "C-unwind" fn executor_start_hook(query_desc: *mut pg_sys::QueryDe
     } else {
         cstr_or(pg_sys::debug_query_string, "").into_owned()
     };
-    push_span(&source, "query", Origin::Executor(query_desc));
+    let name = statement_name(unsafe { (*query_desc).plannedstmt });
+    push_span(&source, name, Origin::Executor(query_desc));
 }
 
 /// `ExecutorRun` hook, Postgres 13–17 signature (with `execute_once`).
@@ -800,7 +827,8 @@ unsafe extern "C-unwind" fn process_utility_hook(
         && !is_tx_control_utility(pstmt);
     if capture {
         let statement = CStr::from_ptr(query_string).to_string_lossy().into_owned();
-        push_span(&statement, "utility", Origin::Utility);
+        let name = statement_name(pstmt);
+        push_span(&statement, name, Origin::Utility);
         call_prev_process_utility(
             pstmt,
             query_string,

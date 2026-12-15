@@ -99,37 +99,50 @@ unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
         return;
     }
 
-    let mut attrs: Vec<(String, String)> = vec![
-        ("db.system".to_string(), "postgresql".to_string()),
-        ("db.severity".to_string(), sev_text.to_string()),
-    ];
+    let mut attrs: Vec<(String, AnyValue)> = vec![(
+        "db.system.name".to_string(),
+        AnyValue::String("postgresql".into()),
+    )];
     if !(*edata).funcname.is_null() {
         attrs.push((
-            "code.function".to_string(),
-            CStr::from_ptr((*edata).funcname)
-                .to_string_lossy()
-                .into_owned(),
+            "code.function.name".to_string(),
+            AnyValue::String(
+                CStr::from_ptr((*edata).funcname)
+                    .to_string_lossy()
+                    .into_owned()
+                    .into(),
+            ),
         ));
     }
     if !(*edata).filename.is_null() {
         attrs.push((
-            "code.filepath".to_string(),
-            CStr::from_ptr((*edata).filename)
-                .to_string_lossy()
-                .into_owned(),
-        ));
-    }
-    if !(*edata).detail.is_null() {
-        attrs.push((
-            "db.log.detail".to_string(),
-            CStr::from_ptr((*edata).detail)
-                .to_string_lossy()
-                .into_owned(),
+            "code.file.path".to_string(),
+            AnyValue::String(
+                CStr::from_ptr((*edata).filename)
+                    .to_string_lossy()
+                    .into_owned()
+                    .into(),
+            ),
         ));
     }
     attrs.push((
-        "db.pid".to_string(),
-        unsafe { pg_sys::MyProcPid }.to_string(),
+        "code.line.number".to_string(),
+        AnyValue::Int(i64::from((*edata).lineno)),
+    ));
+    if !(*edata).detail.is_null() {
+        attrs.push((
+            "db.log.detail".to_string(),
+            AnyValue::String(
+                CStr::from_ptr((*edata).detail)
+                    .to_string_lossy()
+                    .into_owned()
+                    .into(),
+            ),
+        ));
+    }
+    attrs.push((
+        "process.pid".to_string(),
+        AnyValue::Int(i64::from(unsafe { pg_sys::MyProcPid })),
     ));
 
     let now = SystemTime::now();
@@ -143,7 +156,7 @@ unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
     record.add_attributes(
         attrs
             .into_iter()
-            .map(|(k, v)| (opentelemetry::Key::new(k), AnyValue::String(v.into()))),
+            .map(|(k, v)| (opentelemetry::Key::new(k), v)),
     );
 
     // correlate with the active query span, if any

@@ -117,14 +117,17 @@ These are equivalent to the standard OpenTelemetry environment variables, minus 
 
 | Attribute | Value |
 | --- | --- |
-| span name | `transaction` (explicit transaction blocks), `query` (executor statements) or `utility` (`ProcessUtility` statements) |
-| `db.system` | `postgresql` |
-| `db.name` | database executing the statement |
-| `db.user` | user executing the statement |
-| `db.statement` | full statement text (`transaction` spans omit it) |
-| `db.application_name` | `application_name` of the session |
+| span name & `db.operation.name` | the command tag: `SELECT`, `INSERT`, `ALTER TABLE`, ... (`transaction` spans keep the name `transaction` and no operation) |
+| `db.system.name` | `postgresql` |
+| `db.namespace` | database executing the statement |
+| `server.address` / `server.port` | host name and port of this PostgreSQL instance |
+| `db.query.text` | full statement text (`transaction` spans omit it) |
 | `db.rows_affected` | rows processed |
 | `db.transaction_id` | ID the transaction span would have carried; on query spans of explicit transaction blocks when `transaction_spans` is off |
+
+Statement spans are `CLIENT` spans and follow the stable OpenTelemetry DB
+semantic conventions, so backends such as OpenObserve recognize them as
+database activity.
 
 Explicit transaction blocks get a `transaction` span wrapping their
 statements: it starts when the block's first captured statement runs (its
@@ -158,8 +161,9 @@ counters; from `pg_stat_replication`: `postgresql.replication_byte_lag`.
 ### Logs
 
 Log records carry severity (mapped to OTel severity numbers), message,
-`code.function`, `code.filepath`, and the trace/span ids of the query being
-executed when the message was raised, plus `db.*` attributes.
+`code.function.name`, `code.file.path`, `code.line.number`, `process.pid`,
+and the trace/span ids of the query being executed when the message was
+raised, plus `db.*` attributes.
 
 ## Trace-context propagation
 
